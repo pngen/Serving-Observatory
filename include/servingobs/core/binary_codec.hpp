@@ -134,9 +134,18 @@ public:
     i32 read_i32() { return static_cast<i32>(r_u32()); }
     i64 read_i64() { return static_cast<i64>(r_u64()); }
 
-    bool read_bool() { return r_u8() != 0; }
+    bool read_bool() {
+        const u8 v = r_u8();
+        if (v > 1) fail("invalid boolean " + std::to_string(v));
+        return v != 0;
+    }
 
-    f32 read_f32() { u32 bits = r_u32(); f32 v; std::memcpy(&v, &bits, sizeof(v)); return v; }
+    f32 read_f32() {
+        u32 bits = r_u32();
+        f32 v; std::memcpy(&v, &bits, sizeof(v));
+        if (std::isnan(v) || std::isinf(v)) fail("NaN/Inf floating value rejected");
+        return v;
+    }
     f64 read_f64() {
         u64 bits = r_u64();
         f64 v; std::memcpy(&v, &bits, sizeof(v));

@@ -494,10 +494,10 @@ TEST(coordinator_duplicate_id_rejected) {
     CHECK_EQ(coord.accepted_count(), 1u);
 }
 
-int main() {
+int main(int argc, char** argv) {
     // Ensure a writable scratch directory exists regardless of the cwd (ctest
     // runs the test from the build directory).
     std::error_code ec;
     std::filesystem::create_directories("out", ec);
-    return run_all();
+    return run_all(true, argc > 1 ? argv[1] : "");
 }

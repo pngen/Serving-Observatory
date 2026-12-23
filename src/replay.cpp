@@ -56,7 +56,7 @@ ReplayResult replay(const std::vector<Observation>& observations) {
         const string xex = canonical_explanation(t);
         xw.write_bytes(make_bytes(xex.data(), xex.size()));
         const PhaseInterval& tot = t.get_phase(Phase::TOTAL);
-        lats.push_back(tot.exists ? (tot.end - tot.start) : 0);
+        if (tot.exists) lats.push_back(tot.end - tot.start);
     }
     result.trace_digest = Sha256::hash(tw.data());
     result.explanation_digest = Sha256::hash(xw.data());

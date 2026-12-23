@@ -51,6 +51,7 @@ public:
     Result<std::optional<bytes>> recv_some(std::size_t max);
 
     void set_timeout(int ms);
+    SOCKET native() const { return sock_; }
     // Force a graceful shutdown of the send side.
     void shutdown_send();
 

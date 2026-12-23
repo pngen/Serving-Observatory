@@ -65,9 +65,12 @@ public:
     const SourceConfig& config() const { return cfg_; }
 
 private:
+    void drop();   // ends the connection
+
     SourceConfig cfg_;
     TcpStream stream_;
-    SessionStatus session_;
+    SessionStatus session_ = SessionStatus::SOBS_DISCONNECTED;
+    u64 unread_acks_ = 0;   // acks of observations sent, not read yet
     bool registered_ = false;
     SeqNum seq_ = 0;
     u64 serial_ = 0;   // used to derive deterministic observation ids

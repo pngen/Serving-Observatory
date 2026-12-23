@@ -35,6 +35,14 @@ TimedObs obs_time(const Observation& o) {
     return { 0, false };
 }
 
+bool RequestTrace::worker_restarted() const {
+    std::map<std::pair<SourceId, WorkerId>, WorkerBootId> boot;
+    for (const auto& o : evidence) {
+        if (boot.emplace(std::pair(o.source, o.worker), o.boot).first->second != o.boot) return true;
+    }
+    return false;
+}
+
 void RequestTrace::add_phase(Phase p, TimestampNs start, TimestampNs end, Provenance prov,
                              string source, string detail) {
     size_t i = static_cast<size_t>(p);
@@ -69,8 +77,19 @@ RequestTrace reconstruct_trace(const std::vector<Observation>& obs_in, const Req
     tr.trace_id = TraceId(Id128::derive(0x5154, request_id.raw().to_bytes().data(), 16));
 
     auto obs = obs_in;
-    std::sort(obs.begin(), obs.end(), [](const Observation& a, const Observation& b) {
-        TimedObs ta = obs_time(a), tb = obs_time(b);
+    // One clock domain for the whole trace, the one most of the evidence has:
+    // a receive time and a source time have no common zero, so an interval
+    // between them would be invented. An observation without a time in this
+    // domain stays in the trace without one.
+    std::size_t with_recv = 0, with_obs = 0;
+    for (const auto& o : obs) { with_recv += o.has_recv_ts ? 1 : 0; with_obs += o.has_obs_ts ? 1 : 0; }
+    const bool recv_domain = with_recv > 0 && with_recv >= with_obs;
+    auto time_of = [recv_domain](const Observation& o) -> TimedObs {
+        if (recv_domain) return o.has_recv_ts ? TimedObs{ o.recv_ts, true } : TimedObs{ 0, false };
+        return o.has_obs_ts ? TimedObs{ o.obs_ts, false } : TimedObs{ 0, false };
+    };
+    std::sort(obs.begin(), obs.end(), [&](const Observation& a, const Observation& b) {
+        TimedObs ta = time_of(a), tb = time_of(b);
         if (ta.ts != tb.ts) return ta.ts < tb.ts;
         if (ta.in_recv_domain != tb.in_recv_domain) return ta.in_recv_domain > tb.in_recv_domain;
         if (a.seq != b.seq) return a.seq < b.seq;
@@ -108,7 +127,7 @@ RequestTrace reconstruct_trace(const std::vector<Observation>& obs_in, const Req
         TraceEvent ev;
         ev.ordinal = ord++;
         ev.type = o.type;
-        TimedObs t = obs_time(o);
+        TimedObs t = time_of(o);
         ev.ts = t.ts; ev.has_ts = t.ts != 0;
         ev.provenance = o.provenance;
         ev.source = o.source; ev.worker = o.worker; ev.boot = o.boot;
@@ -143,14 +162,14 @@ RequestTrace reconstruct_trace(const std::vector<Observation>& obs_in, const Req
     (void)wdown;  // worker-down presence is preserved in the timeline events
     const Observation* comp = last_obs(obs, ObsType::COMPLETION);
 
-    auto tdom = [&](const Observation* o) -> TimedObs { return o ? obs_time(*o) : TimedObs{0,false}; };
+    auto tdom = [&](const Observation* o) -> TimedObs { return o ? time_of(*o) : TimedObs{0,false}; };
 
     // Arrival.
     TimedObs a = tdom(req);
     if (a.ts == 0) a = tdom(qe);
-    if (a.ts == 0 && !obs.empty()) a = obs_time(obs.front());
+    for (const auto& o : obs) if (a.ts == 0) a = time_of(o);
     TimedObs c = tdom(comp);
-    if (c.ts == 0 && !obs.empty()) c = obs_time(obs.back());
+    if (c.ts == 0 && !obs.empty()) c = time_of(obs.back());
 
     if (a.ts != 0) tr.add_phase(Phase::ARRIVAL, a.ts, a.ts, req ? req->provenance : Provenance::RECONSTRUCTED,
                                 req ? req->source.to_hex() : "", "arrival");
@@ -194,10 +213,12 @@ RequestTrace reconstruct_trace(const std::vector<Observation>& obs_in, const Req
     }
     TimedObs dss = tdom(ds_start), dse = tdom(ds_end);
     if (ds_start && ds_end && dss.ts != 0 && dse.ts != 0) {
-        // first token: after prefill end to first decode step end (or start).
-        TimedObs ft_end = tdom(ds_end);
+        // first token: after prefill end to the first decode step end after it.
         TimedObs ft_base = pe.ts != 0 ? pe : dss;
-        if (ft_end.ts < ft_base.ts) ft_end = dss;
+        TimedObs ft_end = ft_base;
+        for (const auto& o : obs) {
+            if (o.type == ObsType::DECODE_STEP_END && time_of(o).ts >= ft_base.ts) { ft_end = time_of(o); break; }
+        }
         tr.add_phase(Phase::FIRST_TOKEN, ft_base.ts, ft_end.ts,
                      Provenance::RECONSTRUCTED, ds_start->source.to_hex(), "first token");
         tr.add_phase(Phase::DECODE, dss.ts, dse.ts,
@@ -226,7 +247,7 @@ RequestTrace reconstruct_trace(const std::vector<Observation>& obs_in, const Req
 
     // Total: arrival -> completion (or last evidence).
     if (a.ts != 0) {
-        TimedObs last = c.ts != 0 ? c : (obs.empty() ? a : obs_time(obs.back()));
+        TimedObs last = c.ts != 0 ? c : (obs.empty() ? a : time_of(obs.back()));
         if (last.ts < a.ts) last.ts = a.ts;
         tr.add_phase(Phase::TOTAL, a.ts, last.ts, Provenance::RECONSTRUCTED, "", "total");
     }

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <string>
 
 namespace servingobs {
@@ -19,11 +20,23 @@ TimestampNs dur(const RequestTrace& t, Phase p) {
     const PhaseInterval& pi = t.get_phase(p);
     return pi.exists && pi.end >= pi.start ? pi.end - pi.start : 0;
 }
-u64 sum_u64(const RequestTrace& t, const char* key) {
-    u64 s = 0;
-    for (const auto& o : t.evidence) s += o.u64_field(key);
-    return s;
+TimestampNs ms_to_ns(f64 ms) {
+    const f64 ns = ms * 1e6;
+    if (!(ns > 0)) return 0;
+    return ns >= 1.8e19 ? std::numeric_limits<TimestampNs>::max() : static_cast<TimestampNs>(ns);
 }
+// The evidence behind one metric: available when something reported it, with
+// the weakest provenance among what did.
+struct Backing {
+    bool any = false;
+    Provenance provenance = Provenance::UNKNOWN;
+    void add(Provenance p) {
+        if (!any) provenance = p;
+        else if (provenance == Provenance::UNKNOWN || p == Provenance::UNKNOWN) provenance = Provenance::UNKNOWN;
+        else provenance = std::max(provenance, p);
+        any = true;
+    }
+};
 }
 
 ResourceAttribution attribute_resources(const RequestTrace& t) {
@@ -67,69 +80,76 @@ ResourceAttribution attribute_resources(const RequestTrace& t) {
     rec("recovery", rv.exists ? a.recovery_time : 0, rv.exists, rv.provenance);
     rec("total", tot.exists ? a.total_latency : 0, tot.exists, tot.provenance);
 
+    auto put = [&](const char* metric, const Backing& b) { mark(a, metric, b.provenance, b.any); };
+
     // Execute time from GpuMs / CpuMs fields.
-    f64 gpu_ms = 0.0; bool has_gpu = false;
+    f64 gpu_ms = 0.0, cpu_ms = 0.0;
+    Backing gpu, cpu;
     for (const auto& o : t.evidence) {
-        if (o.fields.count(FieldKeys::GpuMs)) { gpu_ms += o.f64_field(FieldKeys::GpuMs); has_gpu = true; }
-        if (o.fields.count(FieldKeys::CpuMs)) { a.cpu_exec_time += static_cast<TimestampNs>(o.f64_field(FieldKeys::CpuMs) * 1e6); }
+        if (o.fields.count(FieldKeys::GpuMs)) { gpu_ms += o.f64_field(FieldKeys::GpuMs); gpu.add(o.provenance); }
+        if (o.fields.count(FieldKeys::CpuMs)) { cpu_ms += o.f64_field(FieldKeys::CpuMs); cpu.add(o.provenance); }
     }
-    if (has_gpu) { a.gpu_exec_time = static_cast<TimestampNs>(gpu_ms * 1e6); mark(a, "gpu_exec", Provenance::MEASURED, true); }
-    else mark(a, "gpu_exec", Provenance::UNKNOWN, false);
-    mark(a, "cpu_exec", Provenance::REPORTED, a.cpu_exec_time > 0);
+    a.gpu_exec_time = ms_to_ns(gpu_ms);
+    a.cpu_exec_time = ms_to_ns(cpu_ms);
+    put("gpu_exec", gpu);
+    put("cpu_exec", cpu);
 
     // Byte counts.
-    a.bytes_h2d = sum_u64(t, FieldKeys::BytesH2D);
-    a.bytes_d2h = sum_u64(t, FieldKeys::BytesD2H);
-    a.bytes_inter_node = sum_u64(t, FieldKeys::BytesInterNode);
-    a.bytes_kv = sum_u64(t, FieldKeys::BytesKV);
-    a.bytes_tensor = sum_u64(t, FieldKeys::BytesTensor);
-    a.bytes_workspace = sum_u64(t, FieldKeys::BytesWorkspace);
-    mark(a, "bytes_h2d", Provenance::MEASURED, a.bytes_h2d > 0 || t.evidence.size() > 0);
-    mark(a, "bytes_d2h", Provenance::MEASURED, a.bytes_d2h > 0);
-    mark(a, "bytes_inter_node", Provenance::MEASURED, a.bytes_inter_node > 0);
-    mark(a, "bytes_kv", Provenance::MEASURED, a.bytes_kv > 0);
-    mark(a, "bytes_tensor", Provenance::MEASURED, a.bytes_tensor > 0);
-    mark(a, "bytes_workspace", Provenance::MEASURED, a.bytes_workspace > 0);
+    auto sum_field = [&](const char* metric, const char* key) {
+        u64 s = 0; Backing b;
+        for (const auto& o : t.evidence) if (o.fields.count(key)) { s += o.u64_field(key); b.add(o.provenance); }
+        put(metric, b);
+        return s;
+    };
+    a.bytes_h2d = sum_field("bytes_h2d", FieldKeys::BytesH2D);
+    a.bytes_d2h = sum_field("bytes_d2h", FieldKeys::BytesD2H);
+    a.bytes_inter_node = sum_field("bytes_inter_node", FieldKeys::BytesInterNode);
+    a.bytes_kv = sum_field("bytes_kv", FieldKeys::BytesKV);
+    a.bytes_tensor = sum_field("bytes_tensor", FieldKeys::BytesTensor);
+    a.bytes_workspace = sum_field("bytes_workspace", FieldKeys::BytesWorkspace);
 
     // Cache / reuse.
-    for (const auto& o : t.evidence) {
-        if (o.type == ObsType::KERNEL_HIT) a.kernel_hits += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::KERNEL_MISS) a.kernel_misses += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::GRAPH_HIT) a.graph_hits += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::GRAPH_MISS) a.graph_misses += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::KV_LOOKUP) a.kv_lookups += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::KV_HIT) a.kv_hits += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::KV_MISS) a.kv_misses += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::MODEL_RESIDENCY) a.model_residency_refs += o.u64_field(FieldKeys::Count, 1);
-        else if (o.type == ObsType::ADAPTER_RESIDENCY) a.adapter_residency_refs += o.u64_field(FieldKeys::Count, 1);
-    }
-    mark(a, "kernel_hits", Provenance::MEASURED, a.kernel_hits > 0);
-    mark(a, "kernel_misses", Provenance::MEASURED, a.kernel_misses > 0);
-    mark(a, "graph_hits", Provenance::MEASURED, a.graph_hits > 0);
-    mark(a, "graph_misses", Provenance::MEASURED, a.graph_misses > 0);
-    mark(a, "kv_lookups", Provenance::MEASURED, a.kv_lookups > 0);
-    mark(a, "kv_hits", Provenance::MEASURED, a.kv_hits > 0);
-    mark(a, "kv_misses", Provenance::MEASURED, a.kv_misses > 0);
+    auto sum_events = [&](const char* metric, ObsType type) {
+        u64 s = 0; Backing b;
+        for (const auto& o : t.evidence) if (o.type == type) { s += o.u64_field(FieldKeys::Count, 1); b.add(o.provenance); }
+        put(metric, b);
+        return s;
+    };
+    a.kernel_hits = sum_events("kernel_hits", ObsType::KERNEL_HIT);
+    a.kernel_misses = sum_events("kernel_misses", ObsType::KERNEL_MISS);
+    a.graph_hits = sum_events("graph_hits", ObsType::GRAPH_HIT);
+    a.graph_misses = sum_events("graph_misses", ObsType::GRAPH_MISS);
+    a.kv_lookups = sum_events("kv_lookups", ObsType::KV_LOOKUP);
+    a.kv_hits = sum_events("kv_hits", ObsType::KV_HIT);
+    a.kv_misses = sum_events("kv_misses", ObsType::KV_MISS);
+    a.model_residency_refs = sum_events("model_residency_refs", ObsType::MODEL_RESIDENCY);
+    a.adapter_residency_refs = sum_events("adapter_residency_refs", ObsType::ADAPTER_RESIDENCY);
 
-    // Speculation.
+    // Speculation, tokens, steps.
+    Backing proposed, verified, steps, input, output;
     for (const auto& o : t.evidence) {
-        if (o.type == ObsType::SPECULATION_START) a.spec_proposed += o.u64_field(FieldKeys::SpecTokens, 1);
+        if (o.type == ObsType::SPECULATION_START) { a.spec_proposed += o.u64_field(FieldKeys::SpecTokens, 1); proposed.add(o.provenance); }
         else if (o.type == ObsType::SPECULATION_VERIFY) {
             a.spec_accepted += o.u64_field(FieldKeys::AcceptedTokens, 0);
             a.spec_rejected += o.u64_field(FieldKeys::RejectedTokens, 0);
+            verified.add(o.provenance);
+        } else if (o.type == ObsType::DECODE_STEP_START) {
+            ++a.decode_steps;
+            steps.add(o.provenance);
+            if (o.fields.count(FieldKeys::OutputTokens)) { a.output_tokens = std::max(a.output_tokens, o.u64_field(FieldKeys::OutputTokens)); output.add(o.provenance); }
+        }
+        if ((o.type == ObsType::REQUEST || o.type == ObsType::PREFILL_START) && o.fields.count(FieldKeys::InputTokens)) {
+            a.input_tokens = std::max(a.input_tokens, o.u64_field(FieldKeys::InputTokens));
+            input.add(o.provenance);
         }
     }
-    mark(a, "spec_proposed", Provenance::MEASURED, a.spec_proposed > 0);
-    mark(a, "spec_accepted", Provenance::MEASURED, a.spec_accepted > 0);
-    mark(a, "spec_rejected", Provenance::MEASURED, a.spec_rejected > 0);
+    put("spec_proposed", proposed);
+    put("spec_accepted", verified);
+    put("spec_rejected", verified);
+    put("decode_steps", steps);
+    put("input_tokens", input);
+    put("output_tokens", output);
 
-    // Tokens / steps.
-    a.decode_steps = 0;
-    a.input_tokens = 0; a.output_tokens = 0;
-    for (const auto& o : t.evidence) {
-        if (o.type == ObsType::DECODE_STEP_START) { ++a.decode_steps; a.output_tokens = std::max(a.output_tokens, o.u64_field(FieldKeys::OutputTokens)); }
-        if (o.type == ObsType::REQUEST || o.type == ObsType::PREFILL_START) a.input_tokens = std::max(a.input_tokens, o.u64_field(FieldKeys::InputTokens));
-    }
     if (a.decode_steps > 0 && a.decode_time > 0) {
         // inter-token interval in ms
         a.inter_token_latency_avg_ms = (static_cast<double>(a.decode_time) / static_cast<double>(a.decode_steps)) / 1e6;
@@ -137,10 +157,6 @@ ResourceAttribution attribute_resources(const RequestTrace& t) {
     } else {
         mark(a, "inter_token_ms", Provenance::UNKNOWN, false);
     }
-    mark(a, "decode_steps", Provenance::MEASURED, a.decode_steps > 0);
-    mark(a, "input_tokens", Provenance::MEASURED, a.input_tokens > 0);
-    mark(a, "output_tokens", Provenance::REPORTED, a.output_tokens > 0);
-
     return a;
 }
 

@@ -17,7 +17,6 @@ u64 phase_dur(const RequestTrace& t, Phase p) {
     return pi.exists && pi.end >= pi.start ? pi.end - pi.start : 0;
 }
 u64 count_retry(const RequestTrace& t) { u64 c = 0; for (const auto& o : t.evidence) if (o.type == ObsType::RETRY) ++c; return c; }
-u64 count_obs_of(const RequestTrace& t, ObsType ty) { u64 c = 0; for (const auto& o : t.evidence) if (o.type == ty) ++c; return c; }
 bool any_cold(const RequestTrace& t) {
     for (const auto& o : t.evidence)
         if ((o.type == ObsType::MODEL_RESIDENCY || o.type == ObsType::ADAPTER_RESIDENCY) && !o.bool_field(FieldKeys::IsWarm, true)) return true;
@@ -39,12 +38,14 @@ TraceComparison compare_traces(const RequestTrace& a, const RequestTrace& b) {
         if (da != 0 || db != 0) c.phase_deltas.push_back({ string(phase_name(p)), db - da });
     }
     c.retries_a = count_retry(a); c.retries_b = count_retry(b);
-    c.kv_hits_a = count_obs_of(a, ObsType::KV_HIT); c.kv_hits_b = count_obs_of(b, ObsType::KV_HIT);
-    c.kernel_hits_a = count_obs_of(a, ObsType::KERNEL_HIT); c.kernel_hits_b = count_obs_of(b, ObsType::KERNEL_HIT);
-    c.spec_accepted_a = count_obs_of(a, ObsType::SPECULATION_VERIFY); c.spec_accepted_b = count_obs_of(b, ObsType::SPECULATION_VERIFY);
+    // The amounts, as the attribution reports them, not the number of events.
+    const ResourceAttribution ra = attribute_resources(a), rb = attribute_resources(b);
+    c.kv_hits_a = ra.kv_hits; c.kv_hits_b = rb.kv_hits;
+    c.kernel_hits_a = ra.kernel_hits; c.kernel_hits_b = rb.kernel_hits;
+    c.spec_accepted_a = ra.spec_accepted; c.spec_accepted_b = rb.spec_accepted;
     for (const auto& o : a.evidence) c.bytes_h2d_a += o.u64_field(FieldKeys::BytesH2D);
     for (const auto& o : b.evidence) c.bytes_h2d_b += o.u64_field(FieldKeys::BytesH2D);
-    c.worker_restart_a = a.boots.size() > 1; c.worker_restart_b = b.boots.size() > 1;
+    c.worker_restart_a = a.worker_restarted(); c.worker_restart_b = b.worker_restarted();
     c.cold_model_a = any_cold(a); c.cold_model_b = any_cold(b);
     return c;
 }
@@ -88,20 +89,20 @@ WindowComparison compare_windows(const std::vector<RequestTrace>& a, const std::
     std::vector<u64> la, lb;
     for (const auto& t : a) {
         const PhaseInterval& tot = t.get_phase(Phase::TOTAL);
-        la.push_back(tot.exists ? tot.end - tot.start : 0); w.total_latency_a += la.back();
+        if (tot.exists) { la.push_back(tot.end - tot.start); w.total_latency_a += la.back(); }
+        w.kv_hits_a += attribute_resources(t).kv_hits;
         for (const auto& o : t.evidence) {
             if (o.type == ObsType::RETRY) w.retries_a++;
             else if (o.type == ObsType::WORKER_RESTART || o.type == ObsType::WORKER_DOWN) w.restarts_a++;
-            else if (o.type == ObsType::KV_HIT) w.kv_hits_a++;
         }
     }
     for (const auto& t : b) {
         const PhaseInterval& tot = t.get_phase(Phase::TOTAL);
-        lb.push_back(tot.exists ? tot.end - tot.start : 0); w.total_latency_b += lb.back();
+        if (tot.exists) { lb.push_back(tot.end - tot.start); w.total_latency_b += lb.back(); }
+        w.kv_hits_b += attribute_resources(t).kv_hits;
         for (const auto& o : t.evidence) {
             if (o.type == ObsType::RETRY) w.retries_b++;
             else if (o.type == ObsType::WORKER_RESTART || o.type == ObsType::WORKER_DOWN) w.restarts_b++;
-            else if (o.type == ObsType::KV_HIT) w.kv_hits_b++;
         }
     }
     w.count_a = a.size(); w.count_b = b.size();

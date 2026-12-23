@@ -28,7 +28,10 @@
 namespace servingobs {
 
 constexpr u32 kArchiveMagic = 0x534F4253u;   // "SOBS"
-constexpr u16 kArchiveVersion = 1;
+// Version 2: the trace, explanation and aggregate digests follow the corrected
+// reconstruction (first token, clock domain, availability). Version 1 archives
+// are read; their evidence digest is verified and the others are recomputed.
+constexpr u16 kArchiveVersion = 2;
 
 struct ArchiveContents {
     CoordinatorEpoch epoch = 1;

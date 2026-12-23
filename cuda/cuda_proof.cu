@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -50,24 +51,25 @@ struct GemmTiming { double h2d_ms = 0, kernel_ms = 0, d2h_ms = 0; bool ok = fals
 GemmTiming run_gemm(float* dA, float* dB, float* dC, float* hC,
                     const float* hA, const float* hB, int M, int N, int K, bool corrupt_for_fail) {
     GemmTiming r;
+    std::fill(hC, hC + M * N, 0.0f);  // the result of this run, not of the one before
     cudaEvent_t s, e;
-    cudaEventCreate(&s); cudaEventCreate(&e);
+    cuda_check(cudaEventCreate(&s), "event"); cuda_check(cudaEventCreate(&e), "event");
     r.h2d = static_cast<u64>(M * K * 4) + static_cast<u64>(K * N * 4);
-    cudaEventRecord(s);
-    cudaMemcpy(dA, hA, M * K * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(dB, hB, K * N * sizeof(float), cudaMemcpyHostToDevice);
-    cudaEventRecord(e); cudaEventSynchronize(e);
+    cuda_check(cudaEventRecord(s), "event record");
+    cuda_check(cudaMemcpy(dA, hA, M * K * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    cuda_check(cudaMemcpy(dB, hB, K * N * sizeof(float), cudaMemcpyHostToDevice), "copy");
+    cuda_check(cudaEventRecord(e), "event record"); cuda_check(cudaEventSynchronize(e), "event wait");
     { float _m; cudaEventElapsedTime(&_m, s, e); r.h2d_ms = _m; }
     dim3 block(16, 16), grid((N + 15) / 16, (M + 15) / 16);
-    cudaEventRecord(s);
+    cuda_check(cudaEventRecord(s), "event record");
     gemm_kernel<<<grid, block>>>(dC, dA, dB, M, N, K);
     cuda_check(cudaGetLastError(), "gemm launch");
-    cudaEventRecord(e); cudaEventSynchronize(e);
+    cuda_check(cudaEventRecord(e), "event record"); cuda_check(cudaEventSynchronize(e), "event wait");
     { float _m; cudaEventElapsedTime(&_m, s, e); r.kernel_ms = _m; }
     r.d2h = static_cast<u64>(M * N * 4);
-    cudaEventRecord(s);
-    cudaMemcpy(hC, dC, M * N * sizeof(float), cudaMemcpyDeviceToHost);
-    cudaEventRecord(e); cudaEventSynchronize(e);
+    cuda_check(cudaEventRecord(s), "event record");
+    cuda_check(cudaMemcpy(hC, dC, M * N * sizeof(float), cudaMemcpyDeviceToHost), "copy");
+    cuda_check(cudaEventRecord(e), "event record"); cuda_check(cudaEventSynchronize(e), "event wait");
     { float _m; cudaEventElapsedTime(&_m, s, e); r.d2h_ms = _m; }
     // Verify against CPU reference.
     bool ok = true;
@@ -84,6 +86,11 @@ GemmTiming run_gemm(float* dA, float* dB, float* dC, float* hC,
 }
 
 } // namespace
+
+bool CudaScenario::verified() const {
+    for (const auto& r : runs) if (r.success != (r.name != "prefill_fail")) return false;
+    return !runs.empty();
+}
 
 Json CudaScenario::kpi_json() const {
     Json j = Json::object();
@@ -155,13 +162,14 @@ CudaScenario run_cuda_proof() {
     for (int i = 0; i < DN; ++i) hIn[i] = 0.5f;
     cuda_check(cudaMalloc(&dIn, nBytesD), "alloc in");
     cuda_check(cudaMalloc(&dOut, nBytesD), "alloc out");
-    cudaMemcpy(dIn, hIn.data(), nBytesD, cudaMemcpyHostToDevice);
-    cudaEvent_t s, e2; cudaEventCreate(&s); cudaEventCreate(&e2);
-    cudaEventRecord(s);
+    cuda_check(cudaMemcpy(dIn, hIn.data(), nBytesD, cudaMemcpyHostToDevice), "copy");
+    cudaEvent_t s, e2;
+    cuda_check(cudaEventCreate(&s), "event"); cuda_check(cudaEventCreate(&e2), "event");
+    cuda_check(cudaEventRecord(s), "event record");
     decode_kernel<<<(DN + 255) / 256, 256>>>(dOut, dIn, DN, 0.75f);
     cuda_check(cudaGetLastError(), "decode launch");
-    cudaMemcpy(hOut.data(), dOut, nBytesD, cudaMemcpyDeviceToHost);
-    cudaEventRecord(e2); cudaEventSynchronize(e2);
+    cuda_check(cudaMemcpy(hOut.data(), dOut, nBytesD, cudaMemcpyDeviceToHost), "copy");
+    cuda_check(cudaEventRecord(e2), "event record"); cuda_check(cudaEventSynchronize(e2), "event wait");
     float _dm = 0; cudaEventElapsedTime(&_dm, s, e2); double decode_ms = _dm;
     sc.decode_ms = decode_ms;
     // verify decode
@@ -199,7 +207,7 @@ CudaScenario run_cuda_proof() {
     constexpr ObservationGeneration og = 1;
     constexpr CoordinatorEpoch epoch = 1;
     u64 seq = 0;
-    u64 clock = 1'000'000'000;  // coordinator-domain recv clock in ns
+    u64 clock = 1'000'000'000;  // where the request starts on the coordinator-domain recv clock, in ns
     u64 cold_h2d = cold.h2d, cold_d2h = cold.d2h;
 
     auto mk = [&](ObsType type, const Id128& rid, TimestampNs obs_ts) -> Observation {
@@ -211,7 +219,7 @@ CudaScenario run_cuda_proof() {
         o.seq = ++seq;
         o.provenance = Provenance::MEASURED;
         o.has_obs_ts = true; o.obs_ts = obs_ts;
-        o.has_recv_ts = true; o.recv_ts = clock += 1000;
+        o.has_recv_ts = true; o.recv_ts = clock + obs_ts;
         o.set_id(FieldKeys::RequestId, rid);
         o.id = derive_observation_id(o.source.raw(), o.worker.raw(), o.boot.raw(), o.seq, o.type);
         return o;
@@ -220,6 +228,7 @@ CudaScenario run_cuda_proof() {
     auto add_request = [&](const Id128& rid, bool cold, bool warmCam,
                            double prefill_ms, double decode_ms2, bool retried, double queue_delay) {
         u64 ts = 5000;
+        clock += 1'000'000'000;
         sc.evidence.push_back(mk(ObsType::REQUEST, rid, ts));
         sc.evidence.push_back(mk(ObsType::ADMISSION, rid, ts += 500));
         if (queue_delay > 0) {

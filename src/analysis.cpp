@@ -19,10 +19,11 @@ u64 percentile_of(const std::vector<u64>& values, double p) {
     std::vector<u64> v = values;
     std::sort(v.begin(), v.end());
     // Nearest-rank percentile: the smallest value at or above p% of the set.
+    if (!(p > 0.0)) return v.front();
     double rank = (p / 100.0) * static_cast<double>(v.size());
+    if (rank >= static_cast<double>(v.size())) return v.back();
     size_t idx = static_cast<size_t>(std::ceil(rank));
     if (idx < 1) idx = 1;
-    if (idx > v.size()) idx = v.size();
     return v[idx - 1];
 }
 
@@ -79,10 +80,11 @@ Explanation explain_request(const RequestTrace& t) {
     }
     // Direct evidence: queue length / retries / restarts / cold caches.
     if (t.boots.size() > 1) {
-        add("request spans " + std::to_string(t.boots.size()) + " worker boots (worker restart/failover)",
+        add("request spans " + std::to_string(t.boots.size()) + " worker boots" +
+                (t.worker_restarted() ? " (worker restart/failover)" : " of different workers"),
             ExplanationClass::DIRECTLY_EVIDENCED, Provenance::MEASURED,
             "boots=" + std::to_string(t.boots.size()) + " epochs=" + std::to_string(t.min_epoch) + ".." + std::to_string(t.max_epoch),
-            "recovery", 0.0);
+            t.worker_restarted() ? "recovery" : "total", 0.0);
     }
     if (t.spans_multiple_epochs) {
         add("request spans multiple coordinator epochs (epoch " + std::to_string(t.min_epoch) + ".." + std::to_string(t.max_epoch) + ")",
@@ -186,7 +188,7 @@ TailExplanation explain_one_tail(const RequestTrace& t, const TailMetrics& metri
         f.note = "exclusive_ns=" + std::to_string(c.exclusive_ns) + " prov=" + string(provenance_name(c.provenance));
         te.factors.push_back(std::move(f));
     }
-    if (t.boots.size() > 1) {
+    if (t.worker_restarted()) {
         TailFactor f; f.name = "worker_restart"; f.severity = 0.0;
         f.cls = ExplanationClass::DIRECTLY_EVIDENCED; f.note = "boots=" + std::to_string(t.boots.size());
         te.factors.push_back(std::move(f));
@@ -200,7 +202,18 @@ TailExplanation explain_one_tail(const RequestTrace& t, const TailMetrics& metri
             TailFactor f; f.name = "cold_model"; f.severity = 0.0;
             f.cls = ExplanationClass::DIRECTLY_EVIDENCED; f.note = "cold";
             te.factors.push_back(std::move(f));
+        } else if (o.type == ObsType::ADAPTER_RESIDENCY && !o.bool_field(FieldKeys::IsWarm, true)) {
+            te.factors.push_back({ "cold_adapter", 0.0, ExplanationClass::DIRECTLY_EVIDENCED, "cold" });
+        } else if (o.type == ObsType::FAILURE) {
+            te.factors.push_back({ "failure", 0.0, ExplanationClass::DIRECTLY_EVIDENCED, o.str_field(FieldKeys::Reason) });
+        } else if (o.type == ObsType::CAPACITY_STATE || o.type == ObsType::QUOTA_STATE || o.type == ObsType::SLO_STATE) {
+            te.factors.push_back({ string(obs_type_name(o.type)), 0.0, ExplanationClass::TEMPORALLY_CORRELATED, o.str_field(FieldKeys::Reason) });
         }
+    }
+    const ResourceAttribution at = attribute_resources(t);
+    if (at.has("kv_hits") || at.has("kv_misses")) {
+        te.factors.push_back({ "kv_reuse", 0.0, ExplanationClass::DIRECTLY_EVIDENCED,
+                               "hits=" + std::to_string(at.kv_hits) + " misses=" + std::to_string(at.kv_misses) });
     }
     return te;
 }
@@ -208,8 +221,9 @@ TailExplanation explain_one_tail(const RequestTrace& t, const TailMetrics& metri
 std::vector<TailExplanation> explain_tail(const std::vector<RequestTrace>& traces, double percentile) {
     std::vector<u64> lats;
     for (const auto& t : traces) {
+        // A trace without times has no latency; it is not a fast request.
         const PhaseInterval& tot = t.get_phase(Phase::TOTAL);
-        lats.push_back(tot.exists ? tot.end - tot.start : 0);
+        if (tot.exists) lats.push_back(tot.end - tot.start);
     }
     TailMetrics m = tail_metrics(lats);
     u64 threshold = percentile_of(lats, percentile);
@@ -225,7 +239,8 @@ std::vector<TailExplanation> explain_tail(const std::vector<RequestTrace>& trace
     });
     for (const auto& t : ordered) {
         const PhaseInterval& tot = t.get_phase(Phase::TOTAL);
-        u64 l = tot.exists ? tot.end - tot.start : 0;
+        if (!tot.exists) continue;
+        u64 l = tot.end - tot.start;
         if (l >= threshold) out.push_back(explain_one_tail(t, m));
     }
     return out;
@@ -285,21 +300,20 @@ std::vector<GroupSummary> correlate_by(const std::vector<RequestTrace>& traces,
         u64 l = tot.exists ? tot.end - tot.start : 0;
         string k = key(t);
         Acc& a = acc[k];
-        a.count++; a.total += l; a.lats.push_back(l);
+        a.count++;
+        if (tot.exists) { a.total += l; a.lats.push_back(l); }
+        const ResourceAttribution at = attribute_resources(t);
+        a.kvh += at.kv_hits; a.kvm += at.kv_misses; a.kh += at.kernel_hits; a.km += at.kernel_misses;
         for (const auto& o : t.evidence) {
             if (o.type == ObsType::RETRY) a.retries++;
             else if (o.type == ObsType::WORKER_RESTART || o.type == ObsType::WORKER_DOWN) a.restarts++;
-            else if (o.type == ObsType::KV_HIT) a.kvh++;
-            else if (o.type == ObsType::KV_MISS) a.kvm++;
-            else if (o.type == ObsType::KERNEL_HIT) a.kh++;
-            else if (o.type == ObsType::KERNEL_MISS) a.km++;
         }
     }
     std::vector<GroupSummary> out;
     for (auto& [k, a] : acc) {
         GroupSummary g;
         g.key = k; g.count = a.count; g.total_latency_ns = a.total;
-        g.mean_latency_ns = a.count ? static_cast<double>(a.total) / static_cast<double>(a.count) : 0.0;
+        g.mean_latency_ns = a.lats.empty() ? 0.0 : static_cast<double>(a.total) / static_cast<double>(a.lats.size());
         g.p50_ns = percentile_of(a.lats, 50.0);
         g.p90_ns = percentile_of(a.lats, 90.0);
         g.p99_ns = percentile_of(a.lats, 99.0);

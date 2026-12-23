@@ -42,6 +42,9 @@ struct CudaScenario {
     std::vector<string> synthetic_notes;
 
     Json kpi_json() const;
+
+    // Every run matched its CPU reference, and the corrupted one did not.
+    bool verified() const;
 };
 
 // Run the CUDA proof. Throws std::runtime_error on a CUDA failure.

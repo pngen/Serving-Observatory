@@ -83,6 +83,7 @@ private:
         u64 b = w.raw().hi() ^ (w.raw().lo() * 0x9e3779b97f4a7c15ULL);
         return a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
     }
+    u64 key_for(const SourceId& s, const WorkerId& w) const;
     std::map<u64, SourceAuthority> by_key_;
 };
 

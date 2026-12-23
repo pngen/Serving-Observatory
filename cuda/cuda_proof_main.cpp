@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
         }
         rep.set("traces", std::move(traces));
         std::printf("%s\n", rep.to_pretty().c_str());
-        return saved.ok() ? 0 : 1;
+        return saved.ok() && sc.verified() ? 0 : 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "cuda proof failed: %s\n", e.what());
         return 1;

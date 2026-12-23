@@ -40,7 +40,7 @@ CounterfactualResult counterfactual(const RequestTrace& t, CounterfactualRule ru
         }
         case CounterfactualRule::REMOVE_RETRY: {
             const PhaseInterval& rt = t.get_phase(Phase::RETRY);
-            if (rt.exists) {
+            if (rt.exists && rt.end > rt.start) {
                 u64 dur = rt.end >= rt.start ? rt.end - rt.start : 0;
                 r.changed_inputs.push_back("retry interval " + std::to_string(dur) + " ns removed");
                 r.counterfactual_total = r.original_total >= dur ? r.original_total - dur : 0;

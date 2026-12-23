@@ -43,6 +43,7 @@ add_library(ServingObservatory STATIC
   src/counterfactual.cpp
   src/compare.cpp
 )
+target_compile_features(ServingObservatory PUBLIC cxx_std_20)
 if(WIN32)
   target_link_libraries(ServingObservatory PUBLIC ws2_32)
 endif()
@@ -126,6 +127,9 @@ if(SOBS_BUILD_TESTS)
   target_link_libraries(sobs_tests PRIVATE ServingObservatory)
   target_include_directories(sobs_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   add_test(NAME sobs_tests COMMAND sobs_tests)
+  if(TARGET sobs_cuda_proof)
+    add_test(NAME sobs_cuda_proof COMMAND sobs_cuda_proof)
+  endif()
 endif()
 
 # ---------------------------------------------------------------- examples

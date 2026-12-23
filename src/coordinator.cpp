@@ -16,7 +16,7 @@ namespace servingobs {
 // ------------------------------------------------------------------ coordinator
 void Coordinator::set_epoch(CoordinatorEpoch e) {
     std::lock_guard<std::mutex> lk(mu_);
-    epoch_ = e;
+    if (e > epoch_) epoch_ = e;  // an epoch never comes back
 }
 
 Result<SourceAuthority> Coordinator::register_hello(const HelloPayload& h) {
@@ -25,6 +25,13 @@ Result<SourceAuthority> Coordinator::register_hello(const HelloPayload& h) {
     if (h.epoch < epoch_) {
         return Result<SourceAuthority>::Err("stale epoch " + std::to_string(h.epoch) + " < coordinator epoch " +
                                             std::to_string(epoch_));
+    }
+    if (h.epoch > epoch_) {
+        return Result<SourceAuthority>::Err("epoch " + std::to_string(h.epoch) + " is ahead of coordinator epoch " +
+                                            std::to_string(epoch_));
+    }
+    if (h.source.is_null() || h.worker.is_null() || h.boot.is_null()) {
+        return Result<SourceAuthority>::Err("null source, worker or boot id");
     }
     Observation o;
     o.type = ObsType::REQUEST;
@@ -41,7 +48,18 @@ Result<SourceAuthority> Coordinator::register_hello(const HelloPayload& h) {
 
 IngestResult Coordinator::ingest(const Observation& o) {
     IngestResult r;
+    // What the codec refuses can be neither evidence nor history: an archive
+    // that holds it could not be loaded again.
+    string defect = o.id.is_null() ? "null observation id" : observation_defect(o);
     std::lock_guard<std::mutex> lk(mu_);
+    if (!defect.empty()) {
+        r.decision = static_cast<u8>(RejectKind::AUTHORITY);
+        r.reason = std::move(defect);
+        ++stale_total_;
+        r.accepted_total = accepted_total_;
+        r.rejected_total = stale_total_;
+        return r;
+    }
     // Dedup by id.
     if (accepted_.count(o.id)) {
         r.accepted = false;
@@ -61,6 +79,9 @@ IngestResult Coordinator::ingest(const Observation& o) {
     if (o.epoch < epoch_) {
         d = AuthorityDecision::STALE_EPOCH;
         reason = "stale epoch " + std::to_string(o.epoch) + " < coordinator epoch " + std::to_string(epoch_);
+    } else if (o.epoch > epoch_) {
+        d = AuthorityDecision::STALE_EPOCH;
+        reason = "epoch " + std::to_string(o.epoch) + " is ahead of coordinator epoch " + std::to_string(epoch_);
     } else {
         d = registry_.validate(o, reason);
     }
@@ -112,6 +133,16 @@ std::vector<SourceAuthority> Coordinator::registry_snapshot() const {
     for (const auto& [k, v] : registry_.all()) out.push_back(v);
     return out;
 }
+CoordinatorSnapshot Coordinator::snapshot() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    CoordinatorSnapshot s;
+    s.epoch = epoch_;
+    for (const auto& [k, v] : registry_.all()) s.registry.push_back(v);
+    s.accepted.reserve(accepted_.size());
+    for (const auto& [k, v] : accepted_) s.accepted.push_back(v);
+    s.stale = stale_;
+    return s;
+}
 void Coordinator::reset() {
     std::lock_guard<std::mutex> lk(mu_);
     accepted_.clear();
@@ -143,9 +174,17 @@ void CoordinatorServer::stop() {
     stop_requested_ = true;
     listener_.close();  // wakes accept with an error
     if (accept_thread_.joinable()) accept_thread_.join();
-    std::lock_guard<std::mutex> lk(clients_mu_);
-    for (auto& t : clients_) if (t.joinable()) t.join();
-    clients_.clear();
+    std::list<Client> clients;
+    {
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        // Wake the handlers, busy or blocked: no connection outlasts the server.
+        for (SOCKET s : open_) {
+            ::shutdown(s, SD_BOTH);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        }
+        clients.swap(clients_);
+    }
+    for (auto& c : clients) if (c.thread.joinable()) c.thread.join();
 }
 
 void CoordinatorServer::accept_loop() {
@@ -153,28 +192,41 @@ void CoordinatorServer::accept_loop() {
         auto c = listener_.accept(accept_timeout_ms_);
         if (!c.ok()) {  // timeout or closed; check stop
             if (stop_requested_.load() || !running_.load()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
         TcpStream s = std::move(c.value());
-        {
-            std::lock_guard<std::mutex> lk(clients_mu_);
-            clients_.emplace_back([this, s = std::move(s)]() mutable { handle_client(std::move(s)); });
-        }
+        // A peer that does not read its acks must not block its handler for good.
+        if (accept_timeout_ms_ > 0) s.set_timeout(accept_timeout_ms_);
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        clients_.remove_if([](Client& x) { if (!*x.done) return false; x.thread.join(); return true; });
+        const SOCKET native = s.native();
+        open_.insert(native);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        clients_.push_back({ std::thread([this, native, done, s = std::move(s)]() mutable {
+            handle_client(s);
+            {
+                // Closed under the lock: the number may be given to a new socket at once.
+                std::lock_guard<std::mutex> lock(clients_mu_);
+                open_.erase(native);
+                s.close();
+            }
+            *done = true;
+        }), done });
     }
 }
 
-void CoordinatorServer::handle_client(TcpStream stream) {
+void CoordinatorServer::handle_client(TcpStream& stream) {
     // The connection's read loop performs network I/O (recv), decodes a frame,
     // then hands the decoded payload to the coordinator under its lock, and
     // finally performs network I/O (send) again — never while holding the lock.
-    for (;;) {
+    while (!stop_requested_.load()) {
         auto fr = stream.recv_frame();
         if (!fr.ok()) { break; }  // peer closed, error, or a frame cut short
         if (!fr.value()) {
             // Idle: no frame started within the receive timeout (accepted
             // sockets inherit the listener's). Keep the connection unless the
             // server is stopping; never read bytes outside the framing.
-            if (stop_requested_.load()) break;
             continue;
         }
         auto frame = Frame::decode(fr.value().value());
@@ -186,21 +238,23 @@ void CoordinatorServer::handle_client(TcpStream stream) {
         switch (f.type) {
             case MsgType::HELLO: {
                 auto hp = decode_hello(f.payload);
-                if (!hp.ok()) break;
+                if (!hp.ok()) return;  // a protocol error, like a malformed frame
                 auto auth = coord_.register_hello(hp.value());
-                bytes ack = encode_obs_ack(auth.ok(), static_cast<u8>(AuthorityDecision::ACCEPTED),
+                const AuthorityDecision why = auth.ok() ? AuthorityDecision::ACCEPTED
+                    : hp.value().epoch != coord_.epoch() ? AuthorityDecision::STALE_EPOCH : AuthorityDecision::STALE_BOOT;
+                bytes ack = encode_obs_ack(auth.ok(), static_cast<u8>(why),
                                            auth.ok() ? coord_.accepted_total() : 0, auth.ok() ? "" : auth.error());
                 auto enc = Frame::encode(MsgType::HELLO_ACK, ack);
-                stream.send_all(enc);
+                if (!stream.send_all(enc).ok()) return;
                 break;
             }
             case MsgType::OBS: {
                 auto op = read_observation_payload(f.payload);
-                if (!op.ok()) break;
+                if (!op.ok()) return;
                 IngestResult ir = coord_.ingest(op.value());
                 bytes ack = encode_obs_ack(ir.accepted, ir.decision, ir.accepted_total, ir.reason);
                 auto enc = Frame::encode(MsgType::OBS_ACK, ack);
-                stream.send_all(enc);
+                if (!stream.send_all(enc).ok()) return;
                 break;
             }
             case MsgType::STATUS: {
@@ -211,12 +265,12 @@ void CoordinatorServer::handle_client(TcpStream stream) {
                 sp.dropped_stale = coord_.stale_total();
                 sp.epoch = coord_.epoch();
                 auto enc = Frame::encode(MsgType::STATUS, encode_status(sp));
-                stream.send_all(enc);
+                if (!stream.send_all(enc).ok()) return;
                 break;
             }
             case MsgType::PING: {
                 auto enc = Frame::encode(MsgType::PONG, {});
-                stream.send_all(enc);
+                if (!stream.send_all(enc).ok()) return;
                 break;
             }
             case MsgType::BYE: {

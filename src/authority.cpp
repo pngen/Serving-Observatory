@@ -22,9 +22,20 @@ string_view authority_decision_name(AuthorityDecision d) {
     return "unknown";
 }
 
+u64 SourceRegistry::key_for(const SourceId& s, const WorkerId& w) const {
+    // Two sources can have the same 64-bit key: the second one gets the next
+    // free key. Entries are never removed, so a search ends at its own entry.
+    u64 k = key_of(s, w);
+    for (auto it = by_key_.find(k); it != by_key_.end(); it = by_key_.find(k)) {
+        if (it->second.source == s && it->second.worker == w) break;
+        ++k;
+    }
+    return k;
+}
+
 Result<SourceAuthority> SourceRegistry::register_source(
     const Observation& o, CoordinatorEpoch epoch, bool force_reassign_boot) {
-    u64 k = key_of(o.source, o.worker);
+    u64 k = key_for(o.source, o.worker);
     auto it = by_key_.find(k);
     if (it != by_key_.end()) {
         SourceAuthority& a = it->second;
@@ -61,7 +72,7 @@ Result<SourceAuthority> SourceRegistry::register_source(
 }
 
 AuthorityDecision SourceRegistry::validate(const Observation& o, string& reason) {
-    u64 k = key_of(o.source, o.worker);
+    u64 k = key_for(o.source, o.worker);
     auto it = by_key_.find(k);
     if (it == by_key_.end()) {
         reason = "source " + o.source.to_hex() + " worker " + o.worker.to_hex() + " not registered";
@@ -71,6 +82,10 @@ AuthorityDecision SourceRegistry::validate(const Observation& o, string& reason)
 
     if (o.epoch < a.epoch) {
         reason = "stale epoch " + std::to_string(o.epoch) + " < " + std::to_string(a.epoch);
+        return AuthorityDecision::STALE_EPOCH;
+    }
+    if (o.epoch > a.epoch) {
+        reason = "epoch ahead of authority; must re-register";
         return AuthorityDecision::STALE_EPOCH;
     }
     if (o.src_gen < a.src_gen) {
@@ -93,11 +108,15 @@ AuthorityDecision SourceRegistry::validate(const Observation& o, string& reason)
         reason = "stale boot " + o.boot.to_hex() + " != current " + a.boot.to_hex();
         return AuthorityDecision::STALE_BOOT;
     }
+    if (o.seq == 0) {
+        reason = "sequence 0: sequences start at 1";
+        return AuthorityDecision::OUT_OF_ORDER_SEQUENCE;
+    }
     if (o.seq < a.last_seq) {
         reason = "out-of-order sequence " + std::to_string(o.seq) + " < last " + std::to_string(a.last_seq);
         return AuthorityDecision::OUT_OF_ORDER_SEQUENCE;
     }
-    if (o.seq == a.last_seq && a.last_seq != 0) {
+    if (o.seq == a.last_seq) {
         reason = "duplicate sequence " + std::to_string(o.seq);
         return AuthorityDecision::DUPLICATE_SEQUENCE;
     }
@@ -114,7 +133,7 @@ AuthorityDecision SourceRegistry::validate(const Observation& o, string& reason)
 SourceAuthority SourceRegistry::mark_restart(const SourceId& source, const WorkerId& worker,
                                              const WorkerBootId& new_boot,
                                              CoordinatorEpoch epoch) {
-    u64 k = key_of(source, worker);
+    u64 k = key_for(source, worker);
     SourceAuthority a;
     a.source = source;
     a.worker = worker;
@@ -139,10 +158,10 @@ SourceAuthority SourceRegistry::mark_restart(const SourceId& source, const Worke
 }
 
 bool SourceRegistry::has(const SourceId& source, const WorkerId& worker) const {
-    return by_key_.find(key_of(source, worker)) != by_key_.end();
+    return by_key_.find(key_for(source, worker)) != by_key_.end();
 }
 SourceAuthority SourceRegistry::get(const SourceId& source, const WorkerId& worker) const {
-    auto it = by_key_.find(key_of(source, worker));
+    auto it = by_key_.find(key_for(source, worker));
     if (it == by_key_.end()) return SourceAuthority{};
     return it->second;
 }
@@ -180,7 +199,8 @@ Result<SourceAuthority> read_authority(BinaryReader& r) {
     a.has_last_ts = r.read_u8() != 0;
     if (a.has_last_ts) a.last_obs_ts = r.read_u64();
     u8 h = r.read_u8();
-    a.health = h <= static_cast<u8>(SourceHealth::REJECTED) ? static_cast<SourceHealth>(h) : SourceHealth::UNKNOWN;
+    if (h > static_cast<u8>(SourceHealth::REJECTED)) return Result<SourceAuthority>::Err("invalid source health " + std::to_string(h));
+    a.health = static_cast<SourceHealth>(h);
     a.registered = r.read_u8() != 0;
     a.restart_count = static_cast<int>(r.read_i64());
     if (!r.ok()) return Result<SourceAuthority>::Err("bad authority: " + r.error());

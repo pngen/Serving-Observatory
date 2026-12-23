@@ -3,6 +3,7 @@
 
 #include "servingobs/model/observation.hpp"
 
+#include <cmath>
 #include <limits>
 #include <string>
 
@@ -13,7 +14,7 @@ u64 Observation::u64_field(string_view k, u64 def) const {
     auto it = fields.find(string(k));
     if (it == fields.end()) return def;
     if (const auto* v = std::get_if<u64>(&it->second)) return *v;
-    if (const auto* v = std::get_if<i64>(&it->second)) return static_cast<u64>(*v);
+    if (const auto* v = std::get_if<i64>(&it->second)) return *v >= 0 ? static_cast<u64>(*v) : def;
     return def;
 }
 i64 Observation::i64_field(string_view k, i64 def) const {
@@ -132,17 +133,19 @@ Result<Observation> read_observation(BinaryReader& r) {
     o.seq = r.read_u64();
     o.clock_domain = r.read_str();
     u8 pres = r.read_u8();
+    if (pres > 0x0F) return Result<Observation>::Err("invalid presence bits " + std::to_string(pres));
     if (pres & (1u << 0)) { o.has_obs_ts = true; o.obs_ts = r.read_u64(); }
     if (pres & (1u << 1)) { o.has_recv_ts = true; o.recv_ts = r.read_u64(); }
     if (pres & (1u << 2)) {
         o.has_health = true;
         u8 h = r.read_u8();
-        if (h <= static_cast<u8>(SourceHealth::REJECTED)) o.health = static_cast<SourceHealth>(h);
-        else o.health = SourceHealth::UNKNOWN;
+        if (h > static_cast<u8>(SourceHealth::REJECTED)) return Result<Observation>::Err("invalid source health " + std::to_string(h));
+        o.health = static_cast<SourceHealth>(h);
     }
     if (pres & (1u << 3)) { o.has_confidence = true; o.confidence = r.read_f32(); }
     u8 prov = r.read_u8();
-    if (prov <= static_cast<u8>(Provenance::HEURISTIC)) o.provenance = static_cast<Provenance>(prov);
+    if (prov > static_cast<u8>(Provenance::HEURISTIC)) return Result<Observation>::Err("invalid provenance " + std::to_string(prov));
+    o.provenance = static_cast<Provenance>(prov);
     u64 fcount = r.read_count();
     if (!r.ok()) return Result<Observation>::Err("corrupt observation header: " + r.error());
     if (fcount > 16777216u) return Result<Observation>::Err("field count overflow");
@@ -151,9 +154,23 @@ Result<Observation> read_observation(BinaryReader& r) {
         if (!r.ok()) return Result<Observation>::Err("corrupt field key: " + r.error());
         FieldValue v = read_fv(r);
         if (!r.ok()) return Result<Observation>::Err("corrupt field value for '" + key + "': " + r.error());
-        o.fields.emplace(std::move(key), std::move(v));
+        if (!o.fields.empty() && !(o.fields.rbegin()->first < key))
+            return Result<Observation>::Err("field '" + key + "' is repeated or out of order");
+        o.fields.emplace_hint(o.fields.end(), std::move(key), std::move(v));
     }
+    if (string why = observation_defect(o); !why.empty()) return Result<Observation>::Err(std::move(why));
     return Result<Observation>::Ok(std::move(o));
+}
+
+string observation_defect(const Observation& o) {
+    if (static_cast<u16>(o.type) > static_cast<u16>(ObsType::CAPACITY_STATE)) return "invalid observation type";
+    if (static_cast<u8>(o.provenance) > static_cast<u8>(Provenance::HEURISTIC)) return "invalid provenance";
+    if (o.has_health && static_cast<u8>(o.health) > static_cast<u8>(SourceHealth::REJECTED)) return "invalid source health";
+    if ((o.has_obs_ts && o.obs_ts == 0) || (o.has_recv_ts && o.recv_ts == 0)) return "invalid timestamp 0";
+    if (o.has_confidence && !std::isfinite(o.confidence)) return "NaN/Inf confidence";
+    for (const auto& [k, v] : o.fields)
+        if (const auto* d = std::get_if<f64>(&v); d && !std::isfinite(*d)) return "NaN/Inf in field '" + k + "'";
+    return {};
 }
 
 Digest observation_digest(const Observation& o) {

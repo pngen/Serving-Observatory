@@ -104,6 +104,9 @@ struct RequestTrace {
     void add_phase(Phase p, TimestampNs start, TimestampNs end, Provenance prov,
                    string source, string detail);
     PhaseInterval get_phase(Phase p) const { return phases[static_cast<size_t>(p)]; }
+    // True when one worker served this request under more than one boot. Boots
+    // of different workers are no restart.
+    bool worker_restarted() const;
     bool has_phase(Phase p) const { return phases[static_cast<size_t>(p)].exists; }
 };
 

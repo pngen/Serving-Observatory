@@ -179,6 +179,10 @@ struct Observation {
 void write_observation(BinaryWriter& w, const Observation& o);
 Result<Observation> read_observation(BinaryReader& r);
 
+// Why the codec refuses the observation (invalid enum or timestamp, NaN/Inf);
+// empty when it does not.
+string observation_defect(const Observation& o);
+
 // Standalone payload encode/decode (used as a TCP OBS frame payload).
 bytes encode_observation_payload(const Observation& o);
 Result<Observation> read_observation_payload(const bytes& b);

@@ -71,10 +71,12 @@ inline void check_near(double a, double b, double eps, const char* ea, const cha
     }
 }
 
-inline int run_all(bool verbose_flag = true) {
+// Runs every test, or the named one.
+inline int run_all(bool verbose_flag = true, const std::string& only = {}) {
     verbose() = verbose_flag;
     int passed = 0, failed = 0;
     for (auto& t : registry()) {
+        if (!only.empty() && only != t.name) continue;
         int before = failures();
         try {
             t.fn();

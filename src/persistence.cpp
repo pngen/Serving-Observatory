@@ -4,13 +4,38 @@
 #include "servingobs/store/persistence.hpp"
 #include "servingobs/core/binary_codec.hpp"
 
+#include <io.h>
+
+#include <atomic>
 #include <cstdio>
 #include <fstream>
+#include <map>
 #include <set>
+#include <tuple>
 
 namespace servingobs {
 
 namespace {
+constexpr u64 kMaxRegistry = 1000000, kMaxStale = 100000000ull;
+
+// Accepted evidence came from registered sources, in increasing sequence and
+// under generations the registry has reached. Empty when that holds.
+string impossible_order(const std::vector<SourceAuthority>& registry, const std::vector<Observation>& accepted) {
+    std::map<std::pair<SourceId, WorkerId>, const SourceAuthority*> sources;
+    for (const auto& a : registry)
+        if (!sources.emplace(std::pair(a.source, a.worker), &a).second) return "duplicate source in the registry";
+    std::set<std::tuple<SourceId, WorkerId, WorkerBootId, SeqNum>> seen;
+    for (const auto& o : accepted) {
+        const auto it = sources.find({ o.source, o.worker });
+        if (it == sources.end()) return "accepted observation of an unregistered source";
+        const SourceAuthority& a = *it->second;
+        if (o.src_gen > a.src_gen || o.obs_gen > a.obs_gen) return "accepted observation ahead of its source's generation";
+        if (o.boot == a.boot && o.seq > a.last_seq) return "accepted observation ahead of its source's sequence";
+        if (o.seq != 0 && !seen.insert({ o.source, o.worker, o.boot, o.seq }).second) return "two accepted observations with one sequence";
+    }
+    return {};
+}
+
 // Serialize one observation as length-prefixed bytes in the body.
 void write_obs_entry(BinaryWriter& w, const Observation& o) {
     w.write_bytes(encode_observation_payload(o));
@@ -42,17 +67,18 @@ Result<bytes> file_read_all(const string& path) {
 
 Result<ArchiveContents> build_archive(const Coordinator& c) {
     ArchiveContents a;
-    a.epoch = c.epoch();
     a.created_ns = 0;
     // snapshot
-    std::vector<SourceAuthority> reg = c.registry_snapshot();
-    a.registry = reg;
-    a.stale = c.stale_history();
-    std::vector<Observation> accepted = c.all_accepted();
-    a.accepted = accepted;
+    CoordinatorSnapshot s = c.snapshot();
+    a.epoch = s.epoch;
+    a.registry = std::move(s.registry);
+    a.stale = std::move(s.stale);
+    a.accepted = std::move(s.accepted);
+    if (a.registry.size() > kMaxRegistry || a.stale.size() > kMaxStale)
+        return Result<ArchiveContents>::Err("too many entries for an archive");
 
     // run deterministic replay to produce digests
-    ReplayResult rp = replay(accepted);
+    ReplayResult rp = replay(a.accepted);
     a.stored_evidence_digest = rp.evidence_digest;
     a.stored_trace_digest = rp.trace_digest;
     a.stored_explanation_digest = rp.explanation_digest;
@@ -93,15 +119,26 @@ Result<ArchiveContents> save_archive(const Coordinator& c, const string& path) {
     bytes bodyb = body.data();
     Digest content_digest = Sha256::hash(bodyb);
 
+    if (bodyb.size() > 0xFFFFFFFFull) return Result<ArchiveContents>::Err("archive exceeds 4 GiB");
     BinaryWriter w;
     w.write_u32(static_cast<u32>(bodyb.size()));
-    for (auto b : bodyb) w.write_u8(static_cast<u8>(b));
-    for (auto b : content_digest) w.write_u8(static_cast<u8>(b));
 
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) return Result<ArchiveContents>::Err("cannot open for write: " + path);
-    f.write(reinterpret_cast<const char*>(w.data().data()), static_cast<std::streamsize>(w.data().size()));
-    if (!f) return Result<ArchiveContents>::Err("write failed: " + path);
+    // The previous archive is replaced only by a complete one that is on disk.
+    static std::atomic<u32> serial{0};
+    const string temp = path + "." + std::to_string(GetCurrentProcessId()) + "." + std::to_string(++serial) + ".tmp";
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, temp.c_str(), "wb") != 0 || !f) return Result<ArchiveContents>::Err("cannot open for write: " + temp);
+    auto put = [f](const void* p, std::size_t n) { return std::fwrite(p, 1, n, f) == n; };
+    bool ok = put(w.data().data(), w.data().size()) && put(bodyb.data(), bodyb.size()) &&
+              put(content_digest.data(), content_digest.size()) && std::fflush(f) == 0 && _commit(_fileno(f)) == 0;
+    ok = std::fclose(f) == 0 && ok;
+    // Somebody who is reading the previous archive delays its replacement.
+    for (int attempt = 0; ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == 0; ++attempt) {
+        const DWORD error = GetLastError();
+        ok = attempt < 200 && (error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED);
+        if (ok) Sleep(10);
+    }
+    if (!ok) { std::remove(temp.c_str()); return Result<ArchiveContents>::Err("write failed: " + path); }
     return arch;
 }
 
@@ -131,14 +168,14 @@ Result<ArchiveContents> load_archive(const string& path, bool verify_replay) {
     u32 magic = b.read_u32();
     if (magic != kArchiveMagic) return Result<ArchiveContents>::Err("bad archive magic");
     u16 ver = b.read_u16();
-    if (ver != kArchiveVersion) return Result<ArchiveContents>::Err("unsupported archive version " + std::to_string(ver));
+    if (ver != 1 && ver != kArchiveVersion) return Result<ArchiveContents>::Err("unsupported archive version " + std::to_string(ver));
     b.read_u8(); // reserved
 
     ArchiveContents a;
     a.epoch = b.read_u64();
     a.created_ns = b.read_u64();
     u64 nreg = b.read_count();
-    if (nreg > 1000000) return Result<ArchiveContents>::Err("registry count overflow");
+    if (nreg > kMaxRegistry) return Result<ArchiveContents>::Err("registry count overflow");
     for (u64 i = 0; i < nreg; ++i) {
         auto auth = read_authority(b);
         if (!auth.ok()) return Result<ArchiveContents>::Err("bad authority in archive: " + auth.error());
@@ -154,8 +191,9 @@ Result<ArchiveContents> load_archive(const string& path, bool verify_replay) {
         seen.insert(o.value().id);
         a.accepted.push_back(std::move(o.value()));
     }
+    if (string why = impossible_order(a.registry, a.accepted); !why.empty()) return Result<ArchiveContents>::Err(std::move(why));
     u64 nstale = b.read_count();
-    if (nstale > 100000000ull) return Result<ArchiveContents>::Err("stale count overflow");
+    if (nstale > kMaxStale) return Result<ArchiveContents>::Err("stale count overflow");
     for (u64 i = 0; i < nstale; ++i) {
         auto o = read_obs_entry(b);
         if (!o.ok()) return Result<ArchiveContents>::Err(o.error());
@@ -177,6 +215,11 @@ Result<ArchiveContents> load_archive(const string& path, bool verify_replay) {
     if (verify_replay) {
         ReplayResult rp = replay(a.accepted);
         a.verified_replay = rp;
+        if (ver == 1) {  // written under the earlier reconstruction rules
+            a.stored_trace_digest = rp.trace_digest;
+            a.stored_explanation_digest = rp.explanation_digest;
+            a.stored_aggregate_digest = rp.aggregate_digest;
+        }
         a.replay_match = (rp.evidence_digest == a.stored_evidence_digest) &&
                          (rp.trace_digest == a.stored_trace_digest) &&
                          (rp.explanation_digest == a.stored_explanation_digest) &&

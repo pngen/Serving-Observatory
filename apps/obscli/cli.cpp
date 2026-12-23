@@ -58,7 +58,7 @@ Args parse_args(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
         a.all.push_back(s);
-        if (!s.empty() && s[0] == '-') {
+        if (s.size() > 2 && s[0] == '-' && s[1] == '-') {
             std::size_t eq = s.find('=');
             if (eq != std::string::npos) a.opts[s.substr(2, eq - 2)] = s.substr(eq + 1);
             else if (i + 1 < argc && argv[i + 1][0] != '-') { a.opts[s.substr(2)] = argv[++i]; }
@@ -130,7 +130,8 @@ Result<std::vector<ScriptEntry>> parse_script(const std::string& path) {
         if (kw != "OBS") continue;
         ScriptEntry e; e.kind = ScriptEntry::K::OBS;
         std::string ty; ss >> ty; e.type = obs_type_from_code(ty);
-        ss >> e.obs_ts;
+        if (e.type == ObsType::UNKNOWN) return Result<std::vector<ScriptEntry>>::Err("unknown observation type '" + ty + "'");
+        if (!(ss >> e.obs_ts) && !ss.eof()) return Result<std::vector<ScriptEntry>>::Err("invalid timestamp: " + line);
         std::string kv;
         while (ss >> kv) {
             auto p = kv.find('=');
@@ -242,6 +243,7 @@ int cmd_source(const Args& a) {
         }
     }
     u64 seq = 0;
+    bool sent = true;
     if (!script.empty()) {
         auto entries = parse_script(script);
         if (!entries.ok()) { std::fprintf(stderr, "source: %s\n", entries.error().c_str()); return 2; }
@@ -249,21 +251,21 @@ int cmd_source(const Args& a) {
         for (const auto& e : entries.value()) {
             if (e.kind == ScriptEntry::K::SLEEP) { std::this_thread::sleep_for(std::chrono::milliseconds(e.sleep_ms)); continue; }
             Observation o = apply_entry(src, e, seq);
-            if (fire) { src.send_observation_fire(o); }
+            if (fire) { sent = src.send_observation_fire(o) && sent; }
             else {
                 auto ar = src.send_observation(o);
                 if (ar.ok()) {
                     bool acc = ar.value().payload.accepted;
                     std::printf("ACK %s %s\n", std::string(obs_type_name(e.type)).c_str(), acc ? "ACCEPTED" : ("REJECTED:" + ar.value().payload.reason).c_str());
                     std::fflush(stdout);
-                } else { std::printf("ACK %s NOFRAME\n", std::string(obs_type_name(e.type)).c_str()); std::fflush(stdout); }
+                } else { sent = false; std::printf("ACK %s NOFRAME\n", std::string(obs_type_name(e.type)).c_str()); std::fflush(stdout); }
             }
         }
     }
     u64 hold_ms = oid(a, "hold-ms", 0);
     if (hold_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
     src.disconnect();
-    return 0;
+    return sent ? 0 : 1;
 }
 
 // ================================================================== ingest
@@ -493,7 +495,7 @@ int cmd_cuda(const Args& a) {
     try {
         CudaScenario sc = run_cuda_proof();
         std::printf("%s\n", sc.kpi_json().to_pretty().c_str());
-        return 0;
+        return sc.verified() ? 0 : 1;
     } catch (const std::exception& e) { std::fprintf(stderr, "cuda: %s\n", e.what()); return 1; }
 }
 #else

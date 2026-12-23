@@ -94,7 +94,7 @@ Result<bool> TcpStream::send_all(const byte* data, std::size_t n) {
         int chunk = static_cast<int>(std::min<std::size_t>(n - sent, INT_MAX));
         int w = send(sock_, p + sent, chunk, 0);
         if (w == SOCKET_ERROR) {
-            if (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAETIMEDOUT) continue;
+            // After a timeout part of the frame may be gone: the stream is unusable.
             return Result<bool>::Err("send failed: " + last_wsa_error());
         }
         if (w == 0) return Result<bool>::Err("send reached zero bytes");
@@ -191,9 +191,11 @@ Result<TcpListener> TcpListener::bind(const string& host, u16 port) {
     for (auto* ai = res; ai; ai = ai->ai_next) {
         s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == INVALID_SOCKET) continue;
-        int reuse = 1;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-        if (::bind(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) break;
+        // With SO_REUSEADDR a second coordinator could listen on the same port
+        // and take part of the sources.
+        int exclusive = 1;
+        if (setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == 0 &&
+            ::bind(s, ai->ai_addr, static_cast<int>(ai->ai_addrlen)) == 0) break;
         closesocket(s);
         s = INVALID_SOCKET;
     }
